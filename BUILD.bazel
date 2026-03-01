@@ -1,5 +1,5 @@
-load("@rules_go//proto:def.bzl", "go_proto_library")
 load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load("@rules_go//proto:def.bzl", "go_proto_library")
 
 proto_library(
     name = "librcn-api",
@@ -14,9 +14,12 @@ proto_library(
 go_proto_library(
     name = "go",
     importpath = "retrocomp.network/librcn-api",
-    compilers = ["@rules_go//proto:go_grpc"],
-    protos = [
-        ":librcn-api",
-    ],
+    proto = ":librcn_api_proto",
+    visibility = ["//visibility:public"],
+)
+
+proto_library(
+    name = "librcn_api_proto",
+    srcs = ["common.proto"],
     visibility = ["//visibility:public"],
 )
