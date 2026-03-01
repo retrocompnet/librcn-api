@@ -1,0 +1,45 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of librcn-api, a set of functions used for the
+// Retrocomp Network.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+syntax = "proto3";
+import "librcn-api/common.proto";
+
+option go_package = "retrocomp.network/librcn-api";
+package network.retrocomp.services;
+
+message AllocationResponse {
+  common.Ipv4Address allocation = 1;
+  uint32 days_since_allocated = 2;
+  uint32 time_to_live_days = 3;
+}
+
+message ReleaseRequest {
+  common.Ipv4Address address = 1;
+}
+
+service IPAllocation {
+  // Request a new static IP address for the Endpoint
+  rpc Request(common.Nothing) returns (AllocationResponse) {}
+
+  // Release a new static IP address from the Endpoint
+  rpc Release(ReleaseRequest) returns (common.Nothing) {}
+
+  // Return all IP addresses allocated to the calling Endpoint
+  rpc GetAll(common.Nothing) returns (stream AllocationResponse) {}
+}

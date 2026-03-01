@@ -1,0 +1,43 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of librcn-api, a set of functions used for the
+// Retrocomp Network.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+syntax = "proto3";
+import "librcn-api/common.proto";
+
+option go_package = "retrocomp.network/librcn-api";
+package network.retrocomp.ingress;
+
+message AllocationRequest {
+  // The address to setup or tear down for routing.
+  common.Ipv4Address allocation_addr = 1;
+
+  // The service IP associated with this allocation (on the private
+  // side of the ingress)
+  common.Ipv4Address service_addr = 2;
+}
+
+// Ingress-side remote management service used for network services to help setup allocations.
+service Ingress {
+  // Sets up routing for the given allocation. Adjusts the wrieguard
+  // tunnel to allow for passing trafic from the new allocation.
+  rpc SetUpAllocation(AllocationRequest) returns (common.Nothing) {};
+
+  // Tears down the routing for a given allocation.
+  rpc TearDownAllocation(AllocationRequest) returns (common.Nothing) {};
+}
