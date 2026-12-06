@@ -1,0 +1,241 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of librcn-api, a set of functions used for the
+// Retrocomp Network.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+syntax = "proto3";
+
+import "librcn-api/common.proto";
+
+option go_package = "retrocomp.network/librcn-api";
+
+package network.retrocomp.coord;
+
+// CryptoSuiteVersion identifies an opinionated, immutable cryptographic suite
+// version (following WireGuard's versioned-suite design rather than open cipher
+// negotiation, preventing downgrade attacks).
+//
+// Endpoints MUST enforce a configured min_suite_version floor and reject any
+// SignedKeyTable whose suite_version is unspecified, below min_suite_version,
+// or does not exactly match the suite_version bound inside the signed KeyTable
+// payload.
+enum CryptoSuiteVersion {
+  CRYPTO_SUITE_VERSION_UNSPECIFIED = 0;
+
+  // CRYPTO_SUITE_VERSION_V1 is the fixed hybrid control-plane signing suite:
+  //   - Classical: ECDSA over NIST P-384 with SHA-384
+  //   - Post-quantum: ML-DSA-65 (FIPS 204)
+  // Both signatures MUST verify over the domain-separated SHA-384 digest of
+  // SignedKeyTable.canonical_payload. Ed25519 is explicitly not permitted.
+  //
+  // Future suite revisions allocate CRYPTO_SUITE_VERSION_V2 = 2, etc.
+  CRYPTO_SUITE_VERSION_V1 = 1;
+}
+
+// SignatureAlgorithm identifies an individual concrete signature algorithm
+// carried in a Signature message. Which exact algorithms are required is
+// strictly dictated by CryptoSuiteVersion (no open cipher negotiation).
+// Ed25519 is explicitly excluded.
+enum SignatureAlgorithm {
+  SIGNATURE_ALGORITHM_UNSPECIFIED = 0;
+
+  // NIST P-384 ECDSA with SHA-384 (FIPS 186-5).
+  SIGNATURE_ALGORITHM_ECDSA_P384_SHA384 = 1;
+
+  // Module-Lattice-Based Digital Signature Algorithm, ML-DSA-65 (FIPS 204).
+  SIGNATURE_ALGORITHM_ML_DSA_65 = 2;
+
+  // Stateless Hash-Based Digital Signature Algorithm, SLH-DSA-SHA2-128s
+  // (FIPS 205), reserved for future suite versions / root recovery keys.
+  SIGNATURE_ALGORITHM_SLH_DSA_SHA2_128S = 3;
+}
+
+// Signature holds a single control-plane authority signature over the
+// domain-separated digest of SignedKeyTable.canonical_payload.
+message Signature {
+  // Algorithm used to produce signature bytes.
+  SignatureAlgorithm algorithm = 1;
+
+  // Identifier of the trusted coordination authority signing key.
+  string key_id = 2;
+
+  // Raw algorithm-specific signature bytes.
+  bytes signature = 3;
+}
+
+// SignedKeyTable is the authenticated control-plane envelope distributed by the
+// Coordination service to Endpoints.
+//
+// Verification rules (fail-closed):
+//   1. suite_version MUST be known and >= the Endpoint's min_suite_version.
+//   2. signatures MUST satisfy the exact fixed set mandated by suite_version
+//      (for CRYPTO_SUITE_VERSION_V1: BOTH a valid ECDSA-P384-SHA384 signature
+//      AND a valid ML-DSA-65 signature over the domain-separated SHA-384 digest
+//      of canonical_payload).
+//   3. After signature verification, canonical_payload unmarshals to KeyTable
+//      whose KeyTable.suite_version MUST equal SignedKeyTable.suite_version
+//      (cryptographic binding prevents suite-stripping and downgrade attacks).
+//   4. KeyTable MUST satisfy WF_KeyTable, strictly monotonic epoch progression
+//      (epoch > last_accepted_epoch), and an unexpired lease
+//      (now <= expires_at_unix).
+message SignedKeyTable {
+  // Deterministic canonical serialized KeyTable protobuf bytes.
+  bytes canonical_payload = 1;
+
+  // Exact set of authority signatures required by suite_version.
+  repeated Signature signatures = 2;
+
+  // Immutable cryptographic suite version governing signature verification.
+  CryptoSuiteVersion suite_version = 3;
+}
+
+// UnderlayEndpoint describes a reachable UDP underlay address (IPv4/IPv6 or
+// DNS host plus UDP port) for direct peer-to-peer WireGuard transport.
+message UnderlayEndpoint {
+  string host = 1;
+  uint32 port = 2;
+}
+
+// PeerRecord describes one enrolled Endpoint in the WireGuard cryptokey-routing
+// table (formal/KeyTable.v: PeerRecord).
+//
+// Required per-peer invariant (WF_PeerRecord):
+//   - mgmt_ip MUST lie in the management subnet 10.253.0.0/16.
+//   - Every entry in client_ips MUST lie in the client subnet 10.128.0.0/10
+//     (10.128.0.0 - 10.191.255.255), disjoint from 10.253.0.0/16 (mgmt) and
+//     10.254.0.0/16 (services).
+//   - client_ips MUST contain no duplicate addresses.
+//   - WireGuard AllowedIPs for this peer is {mgmt_ip} U client_ips.
+message PeerRecord {
+  // Unique enrolled node identifier.
+  uint64 node_id = 1;
+
+  // 32-byte WireGuard Curve25519 static public key.
+  bytes wg_public_key = 2;
+
+  // Per-Endpoint management overlay IP in 10.253.0.0/16.
+  network.retrocomp.common.Ipv4Address mgmt_ip = 3;
+
+  // Dynamically allocated retro-client overlay IPs in 10.128.0.0/10.
+  repeated network.retrocomp.common.Ipv4Address client_ips = 4;
+
+  // Candidate underlay UDP endpoints for direct peer-to-peer connectivity.
+  repeated UnderlayEndpoint underlay_endpoints = 5;
+
+  // Preferred fallback relay region if direct UDP traversal cannot succeed.
+  string relay_region = 6;
+
+  // 1,568-byte ML-KEM-1024 encapsulation key once registered; empty before bootstrap.
+  bytes mlkem_public_key = 7;
+
+  // 32-byte SHA-256 commitment to mlkem_public_key enrolled in person via NOC.
+  bytes mlkem_pubkey_sha256 = 8;
+}
+
+// KeyTable is the authoritative snapshot of all active peers and their
+// cryptokey-routing bindings at a given epoch (formal/KeyTable.v: KeyTable).
+//
+// Required global invariants (WF_KeyTable + freshness):
+//   - Every peer satisfies WF_PeerRecord.
+//   - node_id values are strictly unique across peers.
+//   - wg_public_key values are strictly unique across peers.
+//   - AllowedIPs ({mgmt_ip} U client_ips) are pairwise disjoint across all peers.
+//   - epoch is strictly monotonic: Endpoints MUST reject any KeyTable with
+//     epoch <= last_accepted_epoch (rollback protection).
+//   - expires_at_unix enforces a fail-closed lease: issued_at_unix <=
+//     expires_at_unix, and Endpoints MUST reject expired tables and tear down
+//     or freeze stale peer bindings once local time exceeds expires_at_unix.
+//   - suite_version is cryptographically bound inside the signed payload and
+//     MUST match the enclosing SignedKeyTable.suite_version.
+message KeyTable {
+  // Strictly monotonically increasing control-plane epoch.
+  uint64 epoch = 1;
+
+  // UTC Unix timestamp (seconds) when this KeyTable was issued.
+  int64 issued_at_unix = 2;
+
+  // UTC Unix timestamp (seconds) after which this KeyTable lease fails closed.
+  int64 expires_at_unix = 3;
+
+  // Canonical list of active enrolled peers forming the mesh key table.
+  repeated PeerRecord peers = 4;
+
+  // Suite version bound inside the signed payload to prevent suite downgrade.
+  CryptoSuiteVersion suite_version = 5;
+}
+
+// SyncRequest carries the Endpoint's highest accepted KeyTable epoch.
+message SyncRequest {
+  uint64 last_seen_epoch = 1;
+}
+
+// UpdateUnderlayRequest reports the calling Endpoint's observed underlay UDP
+// endpoints to the Coordination service for peer discovery.
+message UpdateUnderlayRequest {
+  repeated UnderlayEndpoint underlay_endpoints = 1;
+}
+
+// UpdateUnderlayResponse acknowledges an underlay endpoint update.
+message UpdateUnderlayResponse {}
+
+// RotateKeyRequest requests rotation of the calling Endpoint's WireGuard
+// static public key. Per the formal model (Step_RotateKey), new_wg_public_key
+// MUST never have been previously enrolled by any node.
+message RotateKeyRequest {
+  bytes new_wg_public_key = 1;
+}
+
+// RotateKeyResponse returns the newly signed KeyTable reflecting the rotated
+// WireGuard public key at an incremented epoch.
+message RotateKeyResponse {
+  SignedKeyTable latest_table = 1;
+}
+
+// RegisterMLKEMKeyRequest uploads the calling Endpoint's 1,568-byte
+// ML-KEM-1024 encapsulation key to bind against its in-person enrolled
+// SHA-256 commitment (mlkem_pubkey_sha256).
+message RegisterMLKEMKeyRequest {
+  bytes mlkem_public_key = 1;
+}
+
+// RegisterMLKEMKeyResponse returns the newly signed KeyTable reflecting the
+// verified ML-KEM-1024 encapsulation key at an incremented epoch.
+message RegisterMLKEMKeyResponse {
+  SignedKeyTable latest_table = 1;
+}
+
+// Coordination is the distributed public-key network control-plane service.
+// It distributes cryptographically signed KeyTables to Endpoints so they can
+// program direct peer-to-peer WireGuard cryptokey routing without central
+// data-plane ingress chokepoints.
+service Coordination {
+  // Fetches the latest signed KeyTable if newer than last_seen_epoch.
+  rpc GetKeyTable(SyncRequest) returns (SignedKeyTable);
+
+  // Streams signed KeyTable updates as epochs advance.
+  rpc WatchKeyTable(SyncRequest) returns (stream SignedKeyTable);
+
+  // Updates the calling Endpoint's advertised underlay UDP endpoints.
+  rpc UpdateUnderlay(UpdateUnderlayRequest) returns (UpdateUnderlayResponse);
+
+  // Rotates the calling Endpoint's WireGuard static public key.
+  rpc RotateKey(RotateKeyRequest) returns (RotateKeyResponse);
+
+  // Registers the calling Endpoint's ML-KEM-1024 encapsulation key against
+  // its in-person enrolled SHA-256 commitment.
+  rpc RegisterMLKEMKey(RegisterMLKEMKeyRequest) returns (RegisterMLKEMKeyResponse);
+}

@@ -1,25 +1,47 @@
-load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
 load("@rules_go//proto:def.bzl", "go_proto_library")
 
 proto_library(
-    name = "librcn-api",
-    srcs = [
-        "common.proto",
-        "ingress.proto",
-        "services.proto",
-    ],
+    name = "common_proto",
+    srcs = ["common.proto"],
     visibility = ["//visibility:public"],
 )
 
-go_proto_library(
-    name = "go",
-    importpath = "retrocomp.network/librcn-api",
-    proto = ":librcn_api_proto",
+proto_library(
+    name = "coord_proto",
+    srcs = ["coord.proto"],
     visibility = ["//visibility:public"],
+    deps = [":common_proto"],
+)
+
+proto_library(
+    name = "services_proto",
+    srcs = ["services.proto"],
+    visibility = ["//visibility:public"],
+    deps = [":common_proto"],
 )
 
 proto_library(
     name = "librcn_api_proto",
-    srcs = ["common.proto"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":common_proto",
+        ":coord_proto",
+        ":services_proto",
+    ],
+)
+
+go_proto_library(
+    name = "go",
+    compilers = [
+        "@rules_go//proto:go_proto",
+        "@rules_go//proto:go_grpc_v2",
+    ],
+    importpath = "retrocomp.network/librcn-api",
+    protos = [
+        ":common_proto",
+        ":coord_proto",
+        ":services_proto",
+    ],
     visibility = ["//visibility:public"],
 )
