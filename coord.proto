@@ -149,6 +149,12 @@ message PeerRecord {
   // user.i.retrocomp.network. (e.g., "bob" -> bob.user.i.retrocomp.network.).
   // When non-empty, username MUST be globally unique across all active peers.
   string username = 9;
+
+  // True once the peer has registered its 1,568-byte ML-KEM-1024 encapsulation
+  // key with the Coordination service. Preserved in compact broadcast mode even
+  // when mlkem_public_key is omitted so peers know they can fetch it on demand
+  // via GetPeerMLKEMKey.
+  bool mlkem_key_registered = 10;
 }
 
 // KeyTable is the authoritative snapshot of all active peers and their
@@ -224,6 +230,54 @@ message RegisterMLKEMKeyResponse {
   SignedKeyTable latest_table = 1;
 }
 
+// KeyTableDelta encodes an incremental state transition from base_epoch to
+// new_epoch along with the SHA-384 digest of the resulting canonical full
+// KeyTable so recipients verify exact cryptographic equivalence to a snapshot.
+message KeyTableDelta {
+  uint64 base_epoch = 1;
+  uint64 new_epoch = 2;
+  int64 issued_at_unix = 3;
+  int64 expires_at_unix = 4;
+  CryptoSuiteVersion suite_version = 5;
+  repeated PeerRecord upserted_peers = 6;
+  repeated uint64 removed_node_ids = 7;
+  bytes full_table_sha384 = 8;
+}
+
+// SignedKeyTableDelta is the authenticated control-plane envelope carrying a
+// deterministically serialized KeyTableDelta signed under the delta domain
+// context (rcn-keytable-delta-v1).
+message SignedKeyTableDelta {
+  bytes canonical_payload = 1;
+  repeated Signature signatures = 2;
+  CryptoSuiteVersion suite_version = 3;
+}
+
+// KeyTableUpdate carries either a full signed KeyTable snapshot or a signed
+// incremental delta on the WatchKeyTableUpdates stream.
+message KeyTableUpdate {
+  oneof update {
+    SignedKeyTable full_table = 1;
+    SignedKeyTableDelta delta = 2;
+  }
+}
+
+// GetPeerMLKEMKeyRequest requests a peer's registered 1,568-byte ML-KEM-1024
+// encapsulation key by node_id or, when node_id is 0, by its 32-byte
+// WireGuard static public key.
+message GetPeerMLKEMKeyRequest {
+  uint64 node_id = 1;
+  bytes wg_public_key = 2;
+}
+
+// GetPeerMLKEMKeyResponse returns an active peer's registered ML-KEM-1024
+// encapsulation key and its enrolled 32-byte SHA-256 commitment.
+message GetPeerMLKEMKeyResponse {
+  uint64 node_id = 1;
+  bytes mlkem_public_key = 2;
+  bytes mlkem_pubkey_sha256 = 3;
+}
+
 // Coordination is the distributed public-key network control-plane service.
 // It distributes cryptographically signed KeyTables to Endpoints so they can
 // program direct peer-to-peer WireGuard cryptokey routing without central
@@ -234,6 +288,15 @@ service Coordination {
 
   // Streams signed KeyTable updates as epochs advance.
   rpc WatchKeyTable(SyncRequest) returns (stream SignedKeyTable);
+
+  // Streams signed incremental KeyTableDelta frames when the client is within
+  // the server's delta history window, falling back to full SignedKeyTable
+  // snapshots on initial sync or lag eviction.
+  rpc WatchKeyTableUpdates(SyncRequest) returns (stream KeyTableUpdate);
+
+  // Fetches an active peer's full 1,568-byte ML-KEM-1024 encapsulation key on
+  // demand for compact broadcast mode.
+  rpc GetPeerMLKEMKey(GetPeerMLKEMKeyRequest) returns (GetPeerMLKEMKeyResponse);
 
   // Updates the calling Endpoint's advertised underlay UDP endpoints.
   rpc UpdateUnderlay(UpdateUnderlayRequest) returns (UpdateUnderlayResponse);
