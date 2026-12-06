@@ -144,6 +144,11 @@ message PeerRecord {
 
   // 32-byte SHA-256 commitment to mlkem_public_key enrolled in person via NOC.
   bytes mlkem_pubkey_sha256 = 8;
+
+  // Optional lowercase RFC 1035 DNS subdomain label under
+  // user.i.retrocomp.network. (e.g., "bob" -> bob.user.i.retrocomp.network.).
+  // When non-empty, username MUST be globally unique across all active peers.
+  string username = 9;
 }
 
 // KeyTable is the authoritative snapshot of all active peers and their
@@ -153,6 +158,7 @@ message PeerRecord {
 //   - Every peer satisfies WF_PeerRecord.
 //   - node_id values are strictly unique across peers.
 //   - wg_public_key values are strictly unique across peers.
+//   - non-empty username values are strictly unique across peers.
 //   - AllowedIPs ({mgmt_ip} U client_ips) are pairwise disjoint across all peers.
 //   - epoch is strictly monotonic: Endpoints MUST reject any KeyTable with
 //     epoch <= last_accepted_epoch (rollback protection).
