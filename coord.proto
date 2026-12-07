@@ -37,10 +37,20 @@ enum CryptoSuiteVersion {
   CRYPTO_SUITE_VERSION_UNSPECIFIED = 0;
 
   // CRYPTO_SUITE_VERSION_V1 is the fixed hybrid control-plane signing suite:
-  //   - Classical: ECDSA over NIST P-384 with SHA-384
-  //   - Post-quantum: ML-DSA-65 (FIPS 204)
-  // Both signatures MUST verify over the domain-separated SHA-384 digest of
-  // SignedKeyTable.canonical_payload. Ed25519 is explicitly not permitted.
+  //   - Classical (SIGNATURE_ALGORITHM_ECDSA_P384_SHA384): ECDSA over NIST
+  //     P-384 signing/verifying SHA-384(domain || 0x00 || canonical_payload).
+  //     Signatures MUST encode canonical low-S ASN.1 DER (s <= N/2); high-S
+  //     and non-canonical DER encodings are rejected fail-closed.
+  //   - Post-quantum (SIGNATURE_ALGORITHM_ML_DSA_65): pure FIPS 204 ML-DSA-65
+  //     signing/verifying directly over raw canonical_payload with FIPS 204
+  //     Context = domain (NOT pre-hashed with SHA-384).
+  //
+  // Domain-separation strings:
+  //   - Full KeyTable snapshots (SignedKeyTable): "rcn-keytable-v1"
+  //   - Incremental deltas (SignedKeyTableDelta): "rcn-keytable-delta-v1"
+  //
+  // Both signatures MUST verify under the same pinned key_id. Ed25519 is
+  // explicitly not permitted.
   //
   // Future suite revisions allocate CRYPTO_SUITE_VERSION_V2 = 2, etc.
   CRYPTO_SUITE_VERSION_V1 = 1;
@@ -53,10 +63,14 @@ enum CryptoSuiteVersion {
 enum SignatureAlgorithm {
   SIGNATURE_ALGORITHM_UNSPECIFIED = 0;
 
-  // NIST P-384 ECDSA with SHA-384 (FIPS 186-5).
+  // NIST P-384 ECDSA with SHA-384 (FIPS 186-5), canonical low-S ASN.1 DER
+  // (s <= N/2; high-S and non-canonical DER rejected fail-closed) over
+  // SHA-384(domain || 0x00 || canonical_payload).
   SIGNATURE_ALGORITHM_ECDSA_P384_SHA384 = 1;
 
-  // Module-Lattice-Based Digital Signature Algorithm, ML-DSA-65 (FIPS 204).
+  // Module-Lattice-Based Digital Signature Algorithm, ML-DSA-65 (FIPS 204),
+  // pure FIPS 204 ML-DSA directly over raw canonical_payload with FIPS 204
+  // Context = domain (NOT pre-hashed with SHA-384).
   SIGNATURE_ALGORITHM_ML_DSA_65 = 2;
 
   // Stateless Hash-Based Digital Signature Algorithm, SLH-DSA-SHA2-128s
@@ -64,8 +78,17 @@ enum SignatureAlgorithm {
   SIGNATURE_ALGORITHM_SLH_DSA_SHA2_128S = 3;
 }
 
-// Signature holds a single control-plane authority signature over the
-// domain-separated digest of SignedKeyTable.canonical_payload.
+// Signature holds a single control-plane authority signature over a signed
+// canonical_payload envelope (SignedKeyTable under domain "rcn-keytable-v1" or
+// SignedKeyTableDelta under domain "rcn-keytable-delta-v1").
+//
+// Signing/verification input and encoding depend on algorithm:
+//   - SIGNATURE_ALGORITHM_ECDSA_P384_SHA384: canonical low-S ASN.1 DER
+//     signature (s <= N/2; high-S and non-canonical DER rejected fail-closed)
+//     over SHA-384(domain || 0x00 || canonical_payload).
+//   - SIGNATURE_ALGORITHM_ML_DSA_65: pure FIPS 204 ML-DSA-65 signature
+//     directly over raw canonical_payload with FIPS 204 Context = domain
+//     (NOT pre-hashed with SHA-384).
 message Signature {
   // Algorithm used to produce signature bytes.
   SignatureAlgorithm algorithm = 1;
@@ -83,9 +106,13 @@ message Signature {
 // Verification rules (fail-closed):
 //   1. suite_version MUST be known and >= the Endpoint's min_suite_version.
 //   2. signatures MUST satisfy the exact fixed set mandated by suite_version
-//      (for CRYPTO_SUITE_VERSION_V1: BOTH a valid ECDSA-P384-SHA384 signature
-//      AND a valid ML-DSA-65 signature over the domain-separated SHA-384 digest
-//      of canonical_payload).
+//      (for CRYPTO_SUITE_VERSION_V1 under domain "rcn-keytable-v1": BOTH a
+//      valid SIGNATURE_ALGORITHM_ECDSA_P384_SHA384 canonical low-S ASN.1 DER
+//      signature (s <= N/2; high-S and non-canonical DER rejected fail-closed)
+//      over SHA-384("rcn-keytable-v1" || 0x00 || canonical_payload) AND a
+//      valid SIGNATURE_ALGORITHM_ML_DSA_65 pure FIPS 204 signature directly
+//      over raw canonical_payload with FIPS 204 Context = "rcn-keytable-v1"
+//      (NOT pre-hashed with SHA-384), sharing the same pinned key_id).
 //   3. After signature verification, canonical_payload unmarshals to KeyTable
 //      whose KeyTable.suite_version MUST equal SignedKeyTable.suite_version
 //      (cryptographic binding prevents suite-stripping and downgrade attacks).
@@ -93,7 +120,10 @@ message Signature {
 //      (epoch > last_accepted_epoch), and an unexpired lease
 //      (now <= expires_at_unix).
 message SignedKeyTable {
-  // Deterministic canonical serialized KeyTable protobuf bytes.
+  // Deterministic canonical serialized KeyTable protobuf bytes. For
+  // consistency with KeyTableDelta.full_table_sha384, canonical KeyTable
+  // serialization sorts KeyTable.peers ascending by node_id prior to
+  // deterministic protobuf encoding.
   bytes canonical_payload = 1;
 
   // Exact set of authority signatures required by suite_version.
@@ -106,7 +136,12 @@ message SignedKeyTable {
 // UnderlayEndpoint describes a reachable UDP underlay address (IPv4/IPv6 or
 // DNS host plus UDP port) for direct peer-to-peer WireGuard transport.
 message UnderlayEndpoint {
+  // Non-empty IPv4/IPv6 literal (without zone ID) or strict RFC 1123 DNS
+  // hostname (1-253 ASCII chars of [a-zA-Z0-9.-], 1-63 char labels with no
+  // leading/trailing hyphen, and a non-all-numeric final label).
   string host = 1;
+
+  // UDP port number; MUST be in [1, 65535].
   uint32 port = 2;
 }
 
@@ -114,14 +149,23 @@ message UnderlayEndpoint {
 // table (formal/KeyTable.v: PeerRecord).
 //
 // Required per-peer invariant (WF_PeerRecord):
+//   - node_id MUST be non-zero.
+//   - wg_public_key MUST be a canonical 32-byte Curve25519 public key
+//     (rejecting all-zero and RFC 7748 low-order points).
 //   - mgmt_ip MUST lie in the management subnet 10.253.0.0/16.
 //   - Every entry in client_ips MUST lie in the client subnet 10.128.0.0/10
 //     (10.128.0.0 - 10.191.255.255), disjoint from 10.253.0.0/16 (mgmt) and
 //     10.254.0.0/16 (services).
 //   - client_ips MUST contain no duplicate addresses.
 //   - WireGuard AllowedIPs for this peer is {mgmt_ip} U client_ips.
+//   - underlay_endpoints MUST contain at most 16 entries, each with a valid
+//     host and port in [1, 65535].
+//   - relay_region, when non-empty, MUST be at most 64 characters matching
+//     ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ (empty allowed).
+//   - username, when non-empty, MUST be a 1-63 char lowercase RFC 1035 DNS
+//     label of [a-z0-9-] with no leading or trailing hyphen.
 message PeerRecord {
-  // Unique enrolled node identifier.
+  // Unique non-zero enrolled node identifier.
   uint64 node_id = 1;
 
   // 32-byte WireGuard Curve25519 static public key.
@@ -134,9 +178,12 @@ message PeerRecord {
   repeated network.retrocomp.common.Ipv4Address client_ips = 4;
 
   // Candidate underlay UDP endpoints for direct peer-to-peer connectivity.
+  // Enforced bound: max 16 entries; each entry MUST have port in [1, 65535].
   repeated UnderlayEndpoint underlay_endpoints = 5;
 
   // Preferred fallback relay region if direct UDP traversal cannot succeed.
+  // Empty is allowed; when non-empty, max 64 characters matching
+  // ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$.
   string relay_region = 6;
 
   // 1,568-byte ML-KEM-1024 encapsulation key once registered; empty before bootstrap.
@@ -147,7 +194,9 @@ message PeerRecord {
 
   // Optional lowercase RFC 1035 DNS subdomain label under
   // user.i.retrocomp.network. (e.g., "bob" -> bob.user.i.retrocomp.network.).
-  // When non-empty, username MUST be globally unique across all active peers.
+  // When non-empty, username MUST be 1-63 ASCII characters from [a-z0-9-] with
+  // no leading or trailing hyphen, and MUST be globally unique across all
+  // active peers.
   string username = 9;
 
   // True once the peer has registered its 1,568-byte ML-KEM-1024 encapsulation
@@ -168,9 +217,10 @@ message PeerRecord {
 //   - AllowedIPs ({mgmt_ip} U client_ips) are pairwise disjoint across all peers.
 //   - epoch is strictly monotonic: Endpoints MUST reject any KeyTable with
 //     epoch <= last_accepted_epoch (rollback protection).
-//   - expires_at_unix enforces a fail-closed lease: issued_at_unix <=
-//     expires_at_unix, and Endpoints MUST reject expired tables and tear down
-//     or freeze stale peer bindings once local time exceeds expires_at_unix.
+//   - expires_at_unix enforces a fail-closed lease: issued_at_unix <
+//     expires_at_unix (strictly greater), and Endpoints MUST reject expired
+//     tables and tear down or freeze stale peer bindings once local time
+//     exceeds expires_at_unix.
 //   - suite_version is cryptographically bound inside the signed payload and
 //     MUST match the enclosing SignedKeyTable.suite_version.
 message KeyTable {
@@ -183,7 +233,9 @@ message KeyTable {
   // UTC Unix timestamp (seconds) after which this KeyTable lease fails closed.
   int64 expires_at_unix = 3;
 
-  // Canonical list of active enrolled peers forming the mesh key table.
+  // Canonical list of active enrolled peers forming the mesh key table, sorted
+  // ascending by node_id for deterministic canonical serialization. Each entry
+  // MUST satisfy WF_PeerRecord and the PeerRecord field bounds.
   repeated PeerRecord peers = 4;
 
   // Suite version bound inside the signed payload to prevent suite downgrade.
@@ -191,6 +243,12 @@ message KeyTable {
 }
 
 // SyncRequest carries the Endpoint's highest accepted KeyTable epoch.
+//
+// In streaming RPCs (WatchKeyTable and WatchKeyTableUpdates), last_seen_epoch
+// is used to skip unchanged epochs or request incremental deltas from that
+// epoch (passing 0 forces an immediate full SignedKeyTable snapshot). In the
+// wire-compatible v1 unary RPC GetKeyTable, the server returns the latest
+// signed SignedKeyTable snapshot.
 message SyncRequest {
   uint64 last_seen_epoch = 1;
 }
@@ -233,23 +291,88 @@ message RegisterMLKEMKeyResponse {
 // KeyTableDelta encodes an incremental state transition from base_epoch to
 // new_epoch along with the SHA-384 digest of the resulting canonical full
 // KeyTable so recipients verify exact cryptographic equivalence to a snapshot.
+//
+// Validation and canonicalization rules:
+//   - new_epoch > base_epoch and issued_at_unix < expires_at_unix.
+//   - upserted_peers and removed_node_ids contain unique, non-zero node IDs
+//     that are disjoint from each other, sorted ascending by node_id. Every
+//     entry in upserted_peers MUST satisfy WF_PeerRecord and PeerRecord field
+//     bounds.
+//   - full_table_sha384 is the 48-byte SHA-384 digest computed over the
+//     deterministic protobuf encoding of the post-delta KeyTable with peers
+//     sorted ascending by node_id.
+//   - Verifiers encountering a full_table_sha384 digest mismatch MUST
+//     fail-closed on the delta (rejecting it without mutating local state) and
+//     trigger an immediate full-snapshot resync (GetKeyTable or
+//     WatchKeyTableUpdates with last_seen_epoch = 0).
 message KeyTableDelta {
   uint64 base_epoch = 1;
   uint64 new_epoch = 2;
   int64 issued_at_unix = 3;
   int64 expires_at_unix = 4;
   CryptoSuiteVersion suite_version = 5;
+
+  // Peers added or modified relative to base_epoch, sorted ascending by
+  // node_id. Each entry MUST satisfy WF_PeerRecord and PeerRecord field bounds
+  // (e.g., max 16 underlay_endpoints with port in [1, 65535], relay_region
+  // <= 64 chars matching ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$, valid username).
   repeated PeerRecord upserted_peers = 6;
+
+  // Unique, non-zero node_ids removed relative to base_epoch, sorted ascending
+  // and disjoint from upserted_peers.
   repeated uint64 removed_node_ids = 7;
+
+  // 48-byte SHA-384 digest over the deterministic protobuf encoding of the
+  // post-delta KeyTable with peers sorted ascending by node_id. On digest
+  // mismatch, verifiers MUST fail-closed on the delta and trigger an immediate
+  // full-snapshot resync (GetKeyTable / WatchKeyTableUpdates with
+  // last_seen_epoch = 0).
   bytes full_table_sha384 = 8;
 }
 
 // SignedKeyTableDelta is the authenticated control-plane envelope carrying a
 // deterministically serialized KeyTableDelta signed under the delta domain
-// context (rcn-keytable-delta-v1).
+// context "rcn-keytable-delta-v1" (distinct from full-table "rcn-keytable-v1").
+//
+// Verification rules (fail-closed):
+//   1. suite_version MUST be known and >= the Endpoint's min_suite_version.
+//   2. signatures MUST satisfy the exact fixed set mandated by suite_version
+//      (for CRYPTO_SUITE_VERSION_V1 under domain "rcn-keytable-delta-v1": BOTH
+//      a valid SIGNATURE_ALGORITHM_ECDSA_P384_SHA384 canonical low-S ASN.1 DER
+//      signature (s <= N/2; high-S and non-canonical DER rejected fail-closed)
+//      over SHA-384("rcn-keytable-delta-v1" || 0x00 || canonical_payload) AND
+//      a valid SIGNATURE_ALGORITHM_ML_DSA_65 pure FIPS 204 signature directly
+//      over raw canonical_payload with FIPS 204 Context =
+//      "rcn-keytable-delta-v1" (NOT pre-hashed with SHA-384), sharing the same
+//      pinned key_id).
+//   3. After signature verification, canonical_payload unmarshals to
+//      KeyTableDelta whose KeyTableDelta.suite_version MUST equal
+//      SignedKeyTableDelta.suite_version.
+//   4. KeyTableDelta MUST satisfy lease validity (issued_at_unix <
+//      expires_at_unix and now <= expires_at_unix), strict epoch progression
+//      (base_epoch == current_epoch and new_epoch > base_epoch), WF_KeyTable
+//      on the post-delta table, and constant-time equality of full_table_sha384
+//      against the SHA-384 digest of the deterministic protobuf encoding of
+//      the post-delta KeyTable with peers sorted ascending by node_id.
+//   5. Failure handling:
+//      - Signature, suite, key_id, freshness, rollback, or structural delta
+//        verification failures MUST be rejected fail-closed while keeping the
+//        stream open (do NOT trigger reconnect/resync on unauthenticated or
+//        invalid frames, preventing MITM-induced full-sync amplification).
+//      - After signatures are verified, if the recipient has no local base
+//        table, has a base_epoch mismatch, or observes a full_table_sha384
+//        digest mismatch against the resulting canonical KeyTable, the
+//        verifier MUST fail-closed on the delta and trigger an immediate
+//        full-snapshot resync (GetKeyTable / WatchKeyTableUpdates with
+//        last_seen_epoch = 0).
 message SignedKeyTableDelta {
+  // Deterministic canonical serialized KeyTableDelta protobuf bytes.
   bytes canonical_payload = 1;
+
+  // Exact set of authority signatures required by suite_version.
   repeated Signature signatures = 2;
+
+  // Immutable cryptographic suite version governing signature verification.
   CryptoSuiteVersion suite_version = 3;
 }
 
@@ -283,7 +406,9 @@ message GetPeerMLKEMKeyResponse {
 // program direct peer-to-peer WireGuard cryptokey routing without central
 // data-plane ingress chokepoints.
 service Coordination {
-  // Fetches the latest signed KeyTable if newer than last_seen_epoch.
+  // Returns the latest signed SignedKeyTable snapshot (wire-compatible v1 unary
+  // RPC; last_seen_epoch is used by streaming WatchKeyTableUpdates /
+  // WatchKeyTable to skip unchanged epochs or request deltas).
   rpc GetKeyTable(SyncRequest) returns (SignedKeyTable);
 
   // Streams signed KeyTable updates as epochs advance.

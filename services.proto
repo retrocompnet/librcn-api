@@ -37,7 +37,7 @@ service IPAllocation {
   // Request a new static IP address for the Endpoint
   rpc Request(common.Nothing) returns (AllocationResponse) {}
 
-  // Release a new static IP address from the Endpoint
+  // Release an allocated static IP address from the Endpoint
   rpc Release(ReleaseRequest) returns (common.Nothing) {}
 
   // Return all IP addresses allocated to the calling Endpoint
